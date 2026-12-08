@@ -7,7 +7,7 @@ from scipy.special import expit
 from scipy.stats import gaussian_kde
 import model
 
-# Safely attempt to import Plotly for interactive plots
+
 try:
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
@@ -61,7 +61,7 @@ def generate_all_plots(ex_res_path="example_res.npy", true_z_path="true_z.npy", 
     p0_vec = vect_params(p0)
 
     subtitles_params = [
-        r'$\beta_1$', r'$\beta_2$', r'$\alpha$', 
+        r'$\beta_1$', r'$\beta_2$', r'$\beta_3$', 
         r'$\Gamma_{11}$', r'$\Gamma_{12}$', r'$\Gamma_{22}$', 
         r'$\Gamma_{13}$', r'$\Gamma_{23}$', r'$\Gamma_{33}$', 
         r'$\sigma^2$'
@@ -359,11 +359,11 @@ def plot_z_population_summary(ex_res_path="example_res.npy", true_z_path="true_z
         padding = (max_val - min_val) * 0.2
         x_grid = np.linspace(min_val - padding, max_val + padding, 1000)
         
-        kde_true = gaussian_kde(true_z[:, j], bw_method=0.15)
+        kde_true = gaussian_kde(true_z[:, j], bw_method='scott')
         ax.plot(x_grid, kde_true(x_grid), color='gray', label='True Z Population', linewidth=1)
         ax.fill_between(x_grid, kde_true(x_grid), alpha=0.25, color='gray')
         
-        kde_map = gaussian_kde(map_z[:, j], bw_method=0.15)
+        kde_map = gaussian_kde(map_z[:, j], bw_method='scott')
         ax.plot(x_grid, kde_map(x_grid), color=colors[j], label='Estimated MAP Population', linewidth=1)
         ax.fill_between(x_grid, kde_map(x_grid), alpha=0.25, color=colors[j])
                 

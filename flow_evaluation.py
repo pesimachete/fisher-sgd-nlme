@@ -33,11 +33,9 @@ def main():
     factor = ex_res.factor[:limit]
     n_individuals = evol_z.shape[1]
 
-    # Calculate Burn-in
     factor1 = np.where(factor == 1)[0]
     burn_in_idx = factor1[-1] if len(factor1) > 0 else int(limit * 0.2)
 
-    # Calculate MAP / Posterior Mean for each individual
     print(f"Calculating Posterior Mean (MAP) using iterations {burn_in_idx} to {evol_z.shape[0]}...")
     valid_z_samples = evol_z[burn_in_idx:, :, :]
     map_z = np.mean(valid_z_samples, axis=0)  # Shape: (n_individuals, 3)
@@ -46,10 +44,9 @@ def main():
 
     x_train = map_z 
     
-    # Reconstruct the model structure
     bound = 5.0
     K = 8
-    num_layers = 16  # Number of coupling layers
+    num_layers = 16  
     base_dist = StandardNormal((3,))
 
     loc = jnp.mean(x_train, axis=0)
@@ -85,7 +82,7 @@ def main():
 
     # Sample from the model
     sample_key = jax.random.key(999)
-    num_generated_samples = 100000
+    num_generated_samples = 10_000_000
     x_generated = flow.sample(sample_key, (num_generated_samples,))
     
     # Filter generated samples that fall way outside the training data distribution to improve visualization
