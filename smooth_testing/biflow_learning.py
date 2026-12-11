@@ -3,6 +3,7 @@ import argparse
 from dataclasses import dataclass, asdict, fields, replace
 
 import numpy as np
+import matplotlib.pyplot as plt
 import jax
 import jax.numpy as jnp
 import jax.random as jr
@@ -16,7 +17,9 @@ from smooth_testing.biflow import ACTIVATIONS, Biflow, FlowConfig, set_active_ma
 from smooth_testing.transformers import TRANSFORMER_TAGS
 from smooth_testing.half_moon import generate_half_moon_data
 from smooth_testing.multimodal import generate_multimodal_data
-from smooth_testing.regularizers import score_sq_norm, hessian_sq_frobenius_fd, param_sq_norm
+from smooth_testing.asymmetric_multimodal import generate_asymmetric_multimodal_data
+from smooth_testing.ring import generate_ring_data
+from smooth_testing.regularizers import score_sq_norm, hessian_trace_hutchinson, param_sq_norm
 
 
 def generate_data(data_type, base_mean, n, prng_key):
@@ -24,14 +27,18 @@ def generate_data(data_type, base_mean, n, prng_key):
         return generate_multimodal_data(base_mean, n, prng_key)
     if data_type == "half_moon":
         return generate_half_moon_data(base_mean, n, prng_key)
-    raise ValueError(f"Unknown data_type '{data_type}', expected 'multimodal' or 'half_moon'.")
+    if data_type == "asymmetric_multimodal":
+        return generate_asymmetric_multimodal_data(base_mean, n, prng_key)
+    if data_type == "ring":
+        return generate_ring_data(base_mean, n, prng_key)
+    raise ValueError(f"Unknown data_type '{data_type}'.")
 
 
 @dataclass(frozen=True)
 class TrainConfig:
     data_type: str = "half_moon"
     num_samples: int = 10000
-    epochs: int = 5000
+    epochs: int = 2000
     batch_size: int = 1000
     learning_rate: float = 1e-3
     weight_decay: float = 0.0
@@ -39,13 +46,13 @@ class TrainConfig:
     standardized_score: bool = False
     hess_weight: float = 1e-3
     hess_subsample_size: int = 100
-    fd_step: float = 1e-2
     param_weight: float = 1e-3
+    checkpoint_every: int = 500  # save model every N epochs; 0 to disable
 
     def tag(self):
         regularizers = [
             f"score{'u' if self.standardized_score else ''}-{self.score_weight:g}" if self.score_weight else "",
-            f"hess-{self.hess_weight:g}-fd{self.fd_step:g}" if self.hess_weight else "",
+            f"hess-{self.hess_weight:g}" if self.hess_weight else "",
             f"param-{self.param_weight:g}" if self.param_weight else "",
         ]
         parts = [
@@ -87,7 +94,7 @@ ARG_CHOICES = {
     "transformer": list(TRANSFORMER_TAGS),
     "conditioner": ["mlp", "pool_dropout"],
     "activation": list(ACTIVATIONS),
-    "data_type": ["half_moon", "multimodal"],
+    "data_type": ["half_moon", "multimodal", "asymmetric_multimodal", "ring"],
 }
 
 
@@ -137,8 +144,8 @@ def make_loss(train_config, scale):
         if train_config.score_weight:
             loss += train_config.score_weight * score_sq_norm(score, score_scale)
         if train_config.hess_weight:
-            loss += train_config.hess_weight * hessian_sq_frobenius_fd(
-                log_prob, x, scale, key, train_config.hess_subsample_size, train_config.fd_step
+            loss += train_config.hess_weight * hessian_trace_hutchinson(
+                log_prob, x, scale, key, train_config.hess_subsample_size
             )
         if train_config.param_weight:
             loss += 0.5 * train_config.param_weight * param_sq_norm(model.coupling_layers)
@@ -147,9 +154,31 @@ def make_loss(train_config, scale):
     return loss_fn
 
 
+def plot_loss_curves(train_losses, val_losses, output_dir):
+    epochs = np.arange(1, len(train_losses) + 1)
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(epochs, train_losses, label="Train NLL", linewidth=1.2)
+    ax.plot(epochs, val_losses, label="Val NLL", linewidth=1.2, linestyle="--")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("NLL")
+    ax.set_title("Training and validation NLL")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    path = os.path.join(output_dir, "loss_curves.png")
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    return path
+
+
 def main(flow_config=FlowConfig(), train_config=TrainConfig()):
     output_dir = output_dir_name(flow_config, train_config)
     os.makedirs(output_dir, exist_ok=True)
+
+    # Subdirectory for model checkpoints
+    checkpoint_dir = os.path.join(output_dir, "checkpoints")
+    if train_config.checkpoint_every:
+        os.makedirs(checkpoint_dir, exist_ok=True)
 
     key = jr.PRNGKey(42)
     key, data_key = jr.split(key)
@@ -187,6 +216,8 @@ def main(flow_config=FlowConfig(), train_config=TrainConfig()):
         return -jnp.mean(set_inference_mode(model, True).flow.log_prob(x))
 
     num_batches = num_train // train_config.batch_size
+    train_losses = []
+    val_losses = []
 
     pbar = trange(train_config.epochs, desc=f"Training {flow_config.tag()}")
     for epoch in pbar:
@@ -200,17 +231,47 @@ def main(flow_config=FlowConfig(), train_config=TrainConfig()):
             biflow_model, opt_state, loss = train_step(biflow_model, opt_state, x_train[batch_indices], step_key)
             epoch_train_loss += loss
 
-        pbar.set_postfix(
-            loss=f"{epoch_train_loss / num_batches:.3f}",
-            val_nll=f"{val_nll(biflow_model, x_val):.3f}",
-        )
+        epoch_train_nll = float(epoch_train_loss / num_batches)
+        epoch_val_nll = float(val_nll(biflow_model, x_val))
+        train_losses.append(epoch_train_nll)
+        val_losses.append(epoch_val_nll)
 
+        pbar.set_postfix(loss=f"{epoch_train_nll:.3f}", val_nll=f"{epoch_val_nll:.3f}")
+
+        # Checkpoint
+        if train_config.checkpoint_every and (epoch + 1) % train_config.checkpoint_every == 0:
+            ckpt_path = os.path.join(checkpoint_dir, f"biflow_epoch_{epoch + 1:05d}.eqx")
+            eqx.tree_serialise_leaves(ckpt_path, biflow_model)
+
+    # Save final model
     model_path = os.path.join(output_dir, "trained_biflow.eqx")
     eqx.tree_serialise_leaves(model_path, biflow_model)
-    np.savez(os.path.join(output_dir, "biflow_meta.npz"), loc=np.array(loc), scale=np.array(scale))
+    np.savez(
+        os.path.join(output_dir, "biflow_meta.npz"),
+        loc=np.array(loc),
+        scale=np.array(scale),
+        base_mean=np.array(base_mean),
+        x_train_min=np.array(x_train.min(axis=0)),
+        x_train_max=np.array(x_train.max(axis=0)),
+    )
+
+    # Save loss arrays
+    np.savez(
+        os.path.join(output_dir, "loss_history.npz"),
+        train_nll=np.array(train_losses),
+        val_nll=np.array(val_losses),
+    )
+
+    # Plot loss curves
+    loss_plot_path = plot_loss_curves(train_losses, val_losses, output_dir)
+
     with open(os.path.join(output_dir, "config.txt"), "w") as config_file:
         config_file.write(f"{asdict(flow_config)}\n{asdict(train_config)}\n")
+
     print(f"\nSaved trained model to {model_path}")
+    print(f"Loss curves saved to {loss_plot_path}")
+    if train_config.checkpoint_every:
+        print(f"Checkpoints saved to {checkpoint_dir}/")
 
 
 if __name__ == "__main__":
