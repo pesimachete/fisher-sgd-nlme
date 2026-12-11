@@ -196,8 +196,24 @@ def main(flow_config=FlowConfig(), train_config=TrainConfig()):
     key, model_key = jr.split(key)
     biflow_model = Biflow(key=model_key, loc=loc, scale=scale, config=flow_config)
 
-    optim = optax.adamw(train_config.learning_rate, weight_decay=train_config.weight_decay)
-    opt_state = optim.init(eqx.filter(biflow_model, eqx.is_inexact_array))
+    # Weight decay must not apply to the Affine layer's loc and scale — these are
+    # fixed data-standardization statistics (mean and std of x_train), not learned
+    # parameters.  Their L2 norm is O(500) vs O(1) for MLP weights, so even a small
+    # weight_decay would pull them aggressively toward zero and break standardization.
+    #
+    # We build a boolean mask over the parameter pytree: True = apply weight decay,
+    # False = plain Adam only.  The Affine layer is always the last bijection.
+    affine = biflow_model.flow.bijection.bijections[-1]
+    all_params = eqx.filter(biflow_model, eqx.is_inexact_array)
+    wd_mask = jax.tree_util.tree_map(
+        lambda x: x is not affine.loc and x is not affine.scale,
+        all_params,
+    )
+    optim = optax.chain(
+        optax.masked(optax.add_decayed_weights(train_config.weight_decay), wd_mask),
+        optax.adam(train_config.learning_rate),
+    )
+    opt_state = optim.init(all_params)
     loss_fn = make_loss(train_config, scale)
 
     @eqx.filter_jit
